@@ -2,7 +2,7 @@
 # the purpose of this is to merge the dewey data with trac
 # for now this is trac data
 # last modified by casey mcnichols
-# last modified on 9.30.26
+# last modified on 12.1.26
 ##########################################
 
 # loading packages -----------------------------
@@ -106,7 +106,6 @@ data <- dbGetQuery(con, sprintf("
 dbDisconnect(con, shutdown = TRUE)
 
 # check what everything looks like ---------
-
 #* Crosswalk ----------------------------
 # check names
 names(crosswalk)
@@ -192,15 +191,18 @@ data[, .(
 # duplicates
 data[, .N, by = ID_STORE][N > 1]
 
+# change class to double 
+data[, ID_STORE := as.numeric(ID_STORE)]
+
 # duplicate rows
-safegraph[duplicated(safegraph)]
+# data[duplicated(data)]
 
 # merging data -----------------------------------------------
 # the way that we merge is going to be 
 # safegraph -> crosswalk -> dewey
 
 # merging safegraph and crosswalk and strip away everything that we dont need
-crosswalk <- safegraph[crosswalk, .(LOCATION_NAME, ISO_COUNTRY_CODE, STORE_ID, PLACEKEY, NAICS_CODE, OPEN_HOURS), on = .(PLACEKEY)]
+crosswalk <- safegraph[crosswalk, .(LOCATION_NAME, ISO_COUNTRY_CODE, ID_STORE, PLACEKEY, NAICS_CODE, OPEN_HOURS), on = .(PLACEKEY)]
 # checking coverage 
 crosswalk[, .(
   observations = .N,
@@ -209,18 +211,20 @@ crosswalk[, .(
 )]
 
 # merge with dewey data
-data <- crosswalk[data, on = .(STORE_ID)]
+data <- crosswalk[data, on = .(ID_STORE = ID_STORE)]
 
-# dewey data cleaning and checking----------------------
+# checking coverage as well
+data[, .(
+  observations = .N,
+  unique_location = uniqueN(LOCATION_NAME ),
+  missing_location = sum(is.na(LOCATION_NAME ))
+)]
+
+
+# dewey data cleaning ----------------------
 # trim the dewey names
 names(data) <- names(data) %>%
   str_trim()
-
-#* keep restaurant observations -------------------------------
-# filter on top categoty
-dewey_restaurants <- dewey %>%
-  filter(top_category == "Restaurants and Other Eating Places"
-  )
 
 #* clean geographic variables ---------------------------------
 dewey_restaurants <- dewey_restaurants %>%
