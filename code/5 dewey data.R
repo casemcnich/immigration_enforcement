@@ -90,14 +90,13 @@ crosswalk <- dbGetQuery(con, sprintf(
   "SELECT * FROM read_parquet('%s/*.parquet')", crosswalk_path))
 
 #* open veraset -----------------------------
-# light columns only. The big text columns are what usually run you out of memory.
-# To add one back, copy its name into the SELECT list:
 #   VISITS_BY_DAY, VISITS_BY_EACH_HOUR, VISITOR_COUNTRY_OF_ORIGIN,
 #   VISITOR_HOME_AGGREGATION, BUCKETED_DWELL_TIMES
+
 data <- dbGetQuery(con, sprintf("
-  SELECT ID_STORE, NAICS_CODE, POSTAL_CODE,
+  SELECT ID_STORE, NAICS_CODE, LOCATION_NAME, STREET_ADDRESS, CITY, POSTAL_CODE, ISO_COUNTRY_CODE, LONGITUDE, LATITUDE,
          DATE_RANGE_START, DATE_RANGE_END,
-         VISIT_COUNTS, VISITOR_COUNTS, MEDIAN_DWELL, DEVICE_TYPE, VISITS_BY_EACH_HOUR
+         VISITOR_COUNTS, MEDIAN_DWELL, DEVICE_TYPE, VISITS_BY_EACH_HOUR
   FROM read_parquet('%s/**/*.parquet')
   WHERE CAST(NAICS_CODE AS VARCHAR) = '722513'
     AND CAST(DATE_RANGE_END AS DATE) <= DATE '2018-12-31'",
@@ -132,74 +131,12 @@ crosswalk[, .N, by = ID_STORE][N > 1]
 crosswalk[ID_STORE %in% c(
   12683373, 12683403, 12683404
 )]
-
-# note on this: Also note that a placekey can occasionally map to multiple store IDs
-# due to POI restatements, so de-duplicate as needed.
-# Spend covers US POIs only, so non-US locations won't match.
-# more than one store per placekey
-crosswalk[, .N, by = PLACEKEY][N > 1]
-# duplicate rows
-crosswalk[duplicated(crosswalk)]
-
-#* Safegraph  ----------------------------
-# check names
-names(safegraph)
-head(safegraph, 3)
-
-# convert to datatable
-setDT(safegraph)
-
-# overall summary
-safegraph[, .(
-  observations = .N,
-  unique_stores = uniqueN(STORE_ID),
-  unique_placekeys = uniqueN(PLACEKEY),
-  missing_stores = sum(is.na(STORE_ID)),
-  missing_placekeys = sum(is.na(PLACEKEY))
-)]
-
-# duplicates
-# there are likewise 22078 duplcate store IDs in this data
-# more than one placekey per store
-safegraph[, .N, by = STORE_ID][N > 1]
-# check on these too
-safegraph[STORE_ID %in% c(
-  18701, 70004, 45537
-)]
-# these ones are very different ??
-
-# more than one store per placekey
-safegraph[, .N, by = PLACEKEY][N > 1]
-# duplicate rows
-safegraph[duplicated(safegraph)]
-
-#* advan  ----------------------------
-# convert to datatable
-setDT(data)
-# check names
-names(data)
-head(data, 3)
-
-# overall summary
-data[, .(
-  observations = .N,
-  unique_stores = uniqueN(ID_STORE ),
-  missing_stores = sum(is.na(ID_STORE ))
-)]
-
-# this kinda makes sense because there should be repeated observations
-# duplicates
-data[, .N, by = ID_STORE][N > 1]
-
-# change class to double 
-data[, ID_STORE := as.numeric(ID_STORE)]
-
-# duplicate rows
-# data[duplicated(data)]
-
+ 
 # merging data -----------------------------------------------
 # the way that we merge is going to be 
 # safegraph -> crosswalk -> dewey
+# make sure all are datatables
+safegraph <- as.data.table(safegraph)
 
 # merging safegraph and crosswalk and strip away everything that we dont need
 crosswalk <- safegraph[crosswalk, .(LOCATION_NAME, ISO_COUNTRY_CODE, ID_STORE, PLACEKEY, NAICS_CODE, OPEN_HOURS), on = .(PLACEKEY)]
@@ -210,21 +147,153 @@ crosswalk[, .(
   missing_location = sum(is.na(LOCATION_NAME ))
 )]
 
-# merge with dewey data
-data <- crosswalk[data, on = .(ID_STORE = ID_STORE)]
+# stores with several placekeys keep the first one for now
+crosswalk <- crosswalk[!is.na(PLACEKEY)]
+crosswalk <- unique(crosswalk, by = "ID_STORE")
+crosswalk[, match_method := "crosswalk"]
 
-# checking coverage as well
-data[, .(
-  observations = .N,
-  unique_location = uniqueN(LOCATION_NAME ),
-  missing_location = sum(is.na(LOCATION_NAME ))
-)]
+# now match on names and addresses ------------------------------
+# check this is converted
+data <- as.data.table(data)
 
+# full list of restaurants
+unique_restaurants <- unique(
+  data[, .(ID_STORE,
+           adv_name   = LOCATION_NAME,
+           adv_street = STREET_ADDRESS,
+           adv_zip    = POSTAL_CODE)],
+  by = "ID_STORE")
+
+# pull out ones that there is no crosswalk to
+unique_restaurants <- unique_restaurants[!ID_STORE %in% crosswalk$ID_STORE]
+nrow(unique_restaurants)
+
+# safegraph places we can match to
+sg_places <- unique(
+  safegraph[, .(PLACEKEY, LOCATION_NAME, ISO_COUNTRY_CODE, NAICS_CODE, OPEN_HOURS,
+                sg_street = STREET_ADDRESS,
+                sg_zip    = POSTAL_CODE)],
+  by = "PLACEKEY")
+
+# clean up addresses and names 
+# swap leverything for abbreviation
+swaps <- c(STREET = "ST", AVENUE = "AVE", BOULEVARD = "BLVD", ROAD = "RD",
+           DRIVE = "DR", LANE = "LN", COURT = "CT", PARKWAY = "PKWY",
+           HIGHWAY = "HWY", NORTH = "N", SOUTH = "S", EAST = "E", WEST = "W")
+
+clean_street <- function(x) {
+  x <- toupper(x)
+  x <- gsub("#.*", "", x) # drop "#12" and anything after
+  x <- gsub("[^A-Z0-9 ]", " ", x) # drop punctuation
+  x <- gsub("\\b(STE|SUITE|UNIT|APT)\\b.*", "", x) # drop unit
+  for (long in names(swaps)) {
+    x <- gsub(paste0("\\b", long, "\\b"), swaps[[long]], x)
+  }
+  x <- str_squish(x)
+  x[x == ""] <- NA #squish it all together annd remove spacing
+  x
+}
+
+# first word of the name only
+first_word <- function(x) word(toupper(gsub("[^A-Za-z0-9 ]", "", x)), 1)
+
+# first 5 digits of the zip
+clean_zip <- function(x) substr(as.character(x), 1, 5)
+
+# apply the functions to the restaurants and places unique skeleton
+unique_restaurants[,    `:=`(street_key = clean_street(adv_street),
+                 zip5       = clean_zip(adv_zip),
+                 name_word  = first_word(adv_name))]
+unique_restaurants[, street_num := str_extract(street_key, "^[0-9]+")]
+
+sg_places[, `:=`(street_key = clean_street(sg_street),
+                 zip5       = clean_zip(sg_zip),
+                 name_word  = first_word(LOCATION_NAME))]
+sg_places[, street_num := str_extract(street_key, "^[0-9]+")]
+
+# match on same street, same zip, first word of the name ------------
+by_address <- merge(
+  unique_restaurants[!is.na(street_key) & !is.na(zip5), .(ID_STORE, street_key, zip5, name_word)],
+  sg_places[!is.na(street_key) & !is.na(zip5), .(PLACEKEY, street_key, zip5, name_word)],
+  by = c("street_key", "zip5", "name_word"))
+
+by_address <- unique(by_address, by = "ID_STORE")   # one match per store
+by_address[, match_method := "address"]
+nrow(by_address)
+
+# fuzzy match -------------------------------
+left <- unique_restaurants[!ID_STORE %in% by_address$ID_STORE]
+
+by_fuzzy <- merge(
+  left[!is.na(zip5) & !is.na(street_num),
+       .(ID_STORE, zip5, street_num, street_key, name_word)],
+  sg_places[!is.na(zip5) & !is.na(street_num),
+            .(PLACEKEY, zip5, street_num,
+              sg_street_key = street_key, sg_name_word = name_word)],
+  by = c("zip5", "street_num"), allow.cartesian = TRUE
+)
+
+# edit distances
+by_fuzzy[, street_dist := mapply(function(x, y) adist(x, y)[1], street_key, sg_street_key)]
+by_fuzzy[, name_dist := mapply(function(x, y) adist(x, y)[1], name_word, sg_name_word)]
+
+# keep close matches
+by_fuzzy <- by_fuzzy[street_dist <= 5 & name_dist <= 3]
+
+# keep closest candidate for each store
+setorder(by_fuzzy, ID_STORE, street_dist, name_dist)
+by_fuzzy <- unique(by_fuzzy, by = "ID_STORE")
+
+# list the match method
+by_fuzzy[, match_method := "fuzzy"]
+
+# 6900 matched like this
+nrow(by_fuzzy)
+
+# add the new matches to the crosswalk ---------------------------------
+extra_matches <- by_address[, .(ID_STORE, PLACEKEY, match_method)]
+
+# set the columns so they are same as the crosswalk and stack
+extra_rows <- sg_places[extra_matches,
+                        .(LOCATION_NAME, ISO_COUNTRY_CODE, ID_STORE, PLACEKEY,
+                          NAICS_CODE, OPEN_HOURS, match_method),
+                        on = .(PLACEKEY)]
+
+# set the store IDs to numeric
+crosswalk[,  ID_STORE := as.numeric(ID_STORE)]
+extra_rows[, ID_STORE := as.numeric(ID_STORE)]
+data[, ID_STORE := as.numeric(ID_STORE)]
+
+crosswalk <- rbind(crosswalk, extra_rows, fill = TRUE)
+
+# attach the matches to the advan data ---------------------------------
+match_lookup <- unique(crosswalk[, .(ID_STORE, PLACEKEY, match_method)],
+                       by = "ID_STORE")
+
+n_before <- nrow(data)
+data <- merge(data, match_lookup, by = "ID_STORE", all.x = TRUE)
+stopifnot(nrow(data) == n_before)
+
+# check how the matching did ------------------------------
+data[is.na(match_method), match_method := "unmatched"]
+
+# by store
+unique(data, by = "ID_STORE")[, .N, by = match_method][, pct := round(100 * N / sum(N), 1)][]
+
+# run checks on the matching
+check_matches <- extra_matches[sample(.N, min(.N, 25))]
+check_matches <- unique_restaurants[check_matches, on = "ID_STORE"]
+check_matches <- sg_places[check_matches, on = "PLACEKEY"]
+check_matches[, .(ID_STORE, match_method, adv_name, LOCATION_NAME, adv_street, sg_street)]
+head(data)
 
 # dewey data cleaning ----------------------
 # trim the dewey names
 names(data) <- names(data) %>%
   str_trim()
+
+# seeing the names
+head(dewey)
 
 #* clean geographic variables ---------------------------------
 dewey_restaurants <- dewey_restaurants %>%
@@ -254,8 +323,7 @@ dewey_restaurants <- dewey_restaurants %>%
     dwell_5_20 = as.numeric(
       str_extract(bucketed_dwell_times, "(?<=5-20\":)\\d+")
     ),# open safegraph
-lazy_safegraph <- open_dataset(safegraph_path, format = "parquet")
-safegraph <- collect(lazy_safegraph)
+    
     
     # 21-60 min
     dwell_21_60 = as.numeric(
@@ -441,6 +509,4 @@ dewey_restaurants %>%
   )
 
 # merge with foia + trac data ---------------------------------
-
-
 
