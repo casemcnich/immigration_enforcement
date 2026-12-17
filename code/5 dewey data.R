@@ -84,7 +84,6 @@ safegraph <- dbGetQuery(con, sprintf("
   FROM read_parquet('%s/*.parquet')
   WHERE CAST(NAICS_CODE AS VARCHAR) IN ('722513', '722511')",
                                      safegraph_path))
-
 #* open crosswalk -----------------------------
 crosswalk <- dbGetQuery(con, sprintf(
   "SELECT * FROM read_parquet('%s/*.parquet')", crosswalk_path))
@@ -161,19 +160,35 @@ unique_restaurants <- unique(
   data[, .(ID_STORE,
            adv_name   = LOCATION_NAME,
            adv_street = STREET_ADDRESS,
-           adv_zip    = POSTAL_CODE)],
+           adv_zip    = POSTAL_CODE,
+           lat        = LATITUDE,
+           lon        = LONGITUDE)],
   by = "ID_STORE")
 
 # pull out ones that there is no crosswalk to
 unique_restaurants <- unique_restaurants[!ID_STORE %in% crosswalk$ID_STORE]
-nrow(unique_restaurants)
+nrow(unique_restaurants) #check the number of rows on this 
 
 # safegraph places we can match to
 sg_places <- unique(
-  safegraph[, .(PLACEKEY, LOCATION_NAME, ISO_COUNTRY_CODE, NAICS_CODE, OPEN_HOURS,
-                sg_street = STREET_ADDRESS,
-                sg_zip    = POSTAL_CODE)],
-  by = "PLACEKEY")
+  safegraph[, .(
+    PLACEKEY,
+    LOCATION_NAME,
+    ISO_COUNTRY_CODE,
+    NAICS_CODE,
+    OPEN_HOURS, OPENED_ON, CLOSED_ON,
+    sg_street = STREET_ADDRESS,
+    sg_zip = POSTAL_CODE
+  )],
+  by = "PLACEKEY"
+)
+
+# filter to just post 2018 places because now we are also matching on geography
+sg_places[, `:=`(OPENED_ON = fifelse(OPENED_ON == "", NA, OPENED_ON),
+                 CLOSED_ON = fifelse(CLOSED_ON == "", NA, CLOSED_ON))]
+# post 2018
+sg_2018 <- sg_places[(is.na(OPENED_ON) | OPENED_ON <= "2018-12") &
+                       (is.na(CLOSED_ON) | CLOSED_ON >= "2018-01")]
 
 # clean up addresses and names 
 # swap leverything for abbreviation
@@ -181,6 +196,7 @@ swaps <- c(STREET = "ST", AVENUE = "AVE", BOULEVARD = "BLVD", ROAD = "RD",
            DRIVE = "DR", LANE = "LN", COURT = "CT", PARKWAY = "PKWY",
            HIGHWAY = "HWY", NORTH = "N", SOUTH = "S", EAST = "E", WEST = "W")
 
+# run a function to make the swaps
 clean_street <- function(x) {
   x <- toupper(x)
   x <- gsub("#.*", "", x) # drop "#12" and anything after
@@ -195,17 +211,29 @@ clean_street <- function(x) {
 }
 
 # first word of the name only
-first_word <- function(x) word(toupper(gsub("[^A-Za-z0-9 ]", "", x)), 1)
+# empty names become NA 
+first_word <- function(x) {
+  w <- word(toupper(gsub("[^A-Za-z0-9 ]", "", x)), 1)
+  w[w == ""] <- NA
+  w
+}
 
 # first 5 digits of the zip
-clean_zip <- function(x) substr(as.character(x), 1, 5)
+# + pad to 5 digits so New England zips keep their leading zero
+clean_zip <- function(x) {
+  z <- substr(as.character(x), 1, 5)
+  short <- !is.na(z) & nchar(z) < 5
+  z[short] <- str_pad(z[short], 5, pad = "0")
+  z
+}
 
-# apply the functions to the restaurants and places unique skeleton
+# apply to the restaurants 
 unique_restaurants[,    `:=`(street_key = clean_street(adv_street),
-                 zip5       = clean_zip(adv_zip),
-                 name_word  = first_word(adv_name))]
+                             zip5       = clean_zip(adv_zip),
+                             name_word  = first_word(adv_name))]
 unique_restaurants[, street_num := str_extract(street_key, "^[0-9]+")]
 
+# apply to unique sg places skeleton
 sg_places[, `:=`(street_key = clean_street(sg_street),
                  zip5       = clean_zip(sg_zip),
                  name_word  = first_word(LOCATION_NAME))]
@@ -213,9 +241,12 @@ sg_places[, street_num := str_extract(street_key, "^[0-9]+")]
 
 # match on same street, same zip, first word of the name ------------
 by_address <- merge(
-  unique_restaurants[!is.na(street_key) & !is.na(zip5), .(ID_STORE, street_key, zip5, name_word)],
-  sg_places[!is.na(street_key) & !is.na(zip5), .(PLACEKEY, street_key, zip5, name_word)],
-  by = c("street_key", "zip5", "name_word"))
+  unique_restaurants[!is.na(street_key) & !is.na(zip5) & !is.na(name_word),
+                     .(ID_STORE, street_key, zip5, name_word)],
+  sg_places[!is.na(street_key) & !is.na(zip5) & !is.na(name_word),
+            .(PLACEKEY, street_key, zip5, name_word)],
+  by = c("street_key", "zip5", "name_word"),
+  allow.cartesian = TRUE)   # NEW: several placekeys can share a street/zip/name
 
 by_address <- unique(by_address, by = "ID_STORE")   # one match per store
 by_address[, match_method := "address"]
@@ -225,9 +256,9 @@ nrow(by_address)
 left <- unique_restaurants[!ID_STORE %in% by_address$ID_STORE]
 
 by_fuzzy <- merge(
-  left[!is.na(zip5) & !is.na(street_num),
+  left[!is.na(zip5) & !is.na(street_num) & !is.na(name_word),   # FIX: added name_word
        .(ID_STORE, zip5, street_num, street_key, name_word)],
-  sg_places[!is.na(zip5) & !is.na(street_num),
+  sg_places[!is.na(zip5) & !is.na(street_num) & !is.na(name_word),   # FIX: added name_word
             .(PLACEKEY, zip5, street_num,
               sg_street_key = street_key, sg_name_word = name_word)],
   by = c("zip5", "street_num"), allow.cartesian = TRUE
@@ -250,10 +281,72 @@ by_fuzzy[, match_method := "fuzzy"]
 # 6900 matched like this
 nrow(by_fuzzy)
 
+# geography match: matching similar stores that are within 100 M of a safagraph place -------------------------------  
+
+#* clean restaurant data for geographic merging --------
+# making a list of restaurants that are left and have lat long
+still_left <- unique_restaurants[
+  !ID_STORE %in% c(by_address$ID_STORE, by_fuzzy$ID_STORE) &
+    !is.na(lat) & !is.na(lon)]
+
+# drop coordinates shared by lots of stores
+still_left[, n_at_coord := .N, by = .(lat, lon)]
+still_left <- still_left[n_at_coord <= 10]
+
+#* clean safegraph places that 
+# drop missing from safegraph 
+sg_geo <- sg_places[!is.na(sg_lat) & !is.na(sg_lon),
+                    .(PLACEKEY, sg_name = LOCATION_NAME, sg_lat, sg_lon)]
+
+# project to meters (EPSG:5070)
+r_sf <- st_transform(st_as_sf(still_left, coords = c("lon", "lat"), crs = 4326), 5070)
+s_sf <- st_transform(st_as_sf(sg_geo, coords = c("sg_lon", "sg_lat"), crs = 4326), 5070)
+
+# find pairs that are within 100 m of each other
+idx   <- st_is_within_distance(r_sf, s_sf, dist = 100)   # 100 m
+pairs <- data.table(r = rep(seq_along(idx), lengths(idx)), s = unlist(idx))
+
+# pull out the geographic coordinates
+rc <- st_coordinates(r_sf)
+sc <- st_coordinates(s_sf)
+
+# now check if the store names of the two stores are similar enough and the distance is close enough
+pairs[, `:=`(
+  ID_STORE = r_sf$ID_STORE[r],
+  PLACEKEY = s_sf$PLACEKEY[s],
+  adv_key  = str_squish(gsub("[^A-Z0-9 ]", " ", toupper(r_sf$adv_name[r]))),
+  sg_key   = str_squish(gsub("[^A-Z0-9 ]", " ", toupper(s_sf$sg_name[s]))),
+  dist_m   = sqrt((rc[r, 1] - sc[s, 1])^2 + (rc[r, 2] - sc[s, 2])^2)
+)]
+
+pairs[, name_sim := stringsim(adv_key, sg_key, method = "jw")]  # Jaro winkler fuzzy match distance
+
+# nearby and similar name, best candidate per store
+by_geo <- pairs[name_sim >= 0.85] #this is the threshold for similarity 
+
+# order the closest and pull out
+setorder(by_geo, ID_STORE, -name_sim, dist_m)
+by_geo <- unique(by_geo, by = "ID_STORE")
+by_geo[, match_method := "geo"]
+nrow(by_geo)
+
+# extra component where we find people that are already 25 meters from each other
+# then we can check these by hand
+by_geo_only <- pairs[dist_m <= 25 & !ID_STORE %in% by_geo$ID_STORE]
+by_geo_only[, n_cand := .N, by = ID_STORE]
+by_geo_only <- by_geo_only[n_cand == 1]
+by_geo_only[, match_method := "geo_only"]
+nrow(by_geo_only)
+
 # add the new matches to the crosswalk ---------------------------------
 extra_matches <- by_address[, .(ID_STORE, PLACEKEY, match_method)]
-
-# set the columns so they are same as the crosswalk and stack
+extra_matches <- rbind(
+  by_address[, .(ID_STORE, PLACEKEY, match_method)],
+  by_fuzzy[,  .(ID_STORE, PLACEKEY, match_method)],
+  by_geo[,    .(ID_STORE, PLACEKEY, match_method)],        # NEW
+  by_geo_only[, .(ID_STORE, PLACEKEY, match_method)]       # NEW
+)
+# fix the columns so we can merge with the existing matches
 extra_rows <- sg_places[extra_matches,
                         .(LOCATION_NAME, ISO_COUNTRY_CODE, ID_STORE, PLACEKEY,
                           NAICS_CODE, OPEN_HOURS, match_method),
@@ -264,6 +357,7 @@ crosswalk[,  ID_STORE := as.numeric(ID_STORE)]
 extra_rows[, ID_STORE := as.numeric(ID_STORE)]
 data[, ID_STORE := as.numeric(ID_STORE)]
 
+# merge the crosswalk and extra rows
 crosswalk <- rbind(crosswalk, extra_rows, fill = TRUE)
 
 # attach the matches to the advan data ---------------------------------
@@ -288,14 +382,9 @@ check_matches[, .(ID_STORE, match_method, adv_name, LOCATION_NAME, adv_street, s
 head(data)
 
 # dewey data cleaning ----------------------
-# trim the dewey names
-names(data) <- names(data) %>%
-  str_trim()
-
-# seeing the names
-head(dewey)
 
 #* clean geographic variables ---------------------------------
+colnames(data)
 dewey_restaurants <- dewey_restaurants %>%
   mutate(
     # poi_cbg is the census blokc, first 5 digits are fips
@@ -510,3 +599,5 @@ dewey_restaurants %>%
 
 # merge with foia + trac data ---------------------------------
 
+
+# visits by hour info:
